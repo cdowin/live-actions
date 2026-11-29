@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -190,7 +191,8 @@ func TestSSEHandler_HandleSSE_Headers(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	// Check SSE headers
-	assert.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+	// gin 1.12 adds ";charset=utf-8" when it renders an event.
+	assert.True(t, strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream"))
 	assert.Equal(t, "no-cache", w.Header().Get("Cache-Control"))
 	assert.Equal(t, "keep-alive", w.Header().Get("Connection"))
 	assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))

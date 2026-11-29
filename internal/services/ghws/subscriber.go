@@ -21,6 +21,9 @@ package ghws
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,11 +73,22 @@ type Config struct {
 	Enterprise string
 	// Events are the webhook event types to subscribe to. Use ["*"] for all.
 	Events []string
-	// Secret is the optional webhook signing secret. Currently informational;
-	// the transport does not verify per-frame signatures because the relay
-	// is already authenticated by Token.
+	// Secret is the webhook signing secret. When set, every relay frame must
+	// carry a matching X-Hub-Signature-256 or it is rejected, the same check
+	// the HTTP endpoint applies.
 	Secret string
 }
+
+const (
+	// maxFrameBytes caps one relay frame. GitHub caps payloads at 25 MB and
+	// the relay base64-encodes the body, so 40 MB leaves room for that.
+	maxFrameBytes = 40 << 20
+	// pingEvery and readTimeout keep a dead socket from hanging forever:
+	// a ping goes out every pingEvery, and the read fails if neither a frame
+	// nor a pong arrives within readTimeout.
+	pingEvery   = 30 * time.Second
+	readTimeout = 90 * time.Second
+)
 
 // Validate returns an error if the configuration is unusable.
 func (c *Config) Validate() error {
@@ -147,7 +161,16 @@ type Subscriber struct {
 	// Tunable retry/backoff knobs for tests.
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
+
+	// ledger, when set, records each hook so a later start can sweep it.
+	ledger *Ledger
+
+	pingEvery   time.Duration
+	readTimeout time.Duration
 }
+
+// SetLedger records every hook this subscriber creates in l.
+func (s *Subscriber) SetLedger(l *Ledger) { s.ledger = l }
 
 // NewSubscriber returns a ready-to-Run subscriber. cfg is validated and
 // normalised; an error is returned only if cfg is invalid.
@@ -162,6 +185,8 @@ func NewSubscriber(cfg Config, ingester Ingester) (*Subscriber, error) {
 		dialer:         websocket.DefaultDialer,
 		initialBackoff: 1 * time.Second,
 		maxBackoff:     60 * time.Second,
+		pingEvery:      pingEvery,
+		readTimeout:    readTimeout,
 	}, nil
 }
 
@@ -211,6 +236,10 @@ func (s *Subscriber) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create hook: %w", err)
 	}
+	if err := s.ledger.Add(hook.URL); err != nil {
+		logger.Logger.Warn("Could not record relay hook; a crash would leave it behind",
+			zap.String("repo", s.cfg.Repo), zap.Error(err))
+	}
 	defer s.deleteHook(context.Background(), hook)
 
 	conn, _, err := s.dialer.DialContext(ctx, hook.WsURL, http.Header{
@@ -231,14 +260,28 @@ func (s *Subscriber) runOnce(ctx context.Context) error {
 		zap.String("enterprise", s.cfg.Enterprise),
 		zap.Int("hook_id", hook.ID))
 
-	// Tear the connection down when ctx is cancelled.
+	conn.SetReadLimit(maxFrameBytes)
+	extend := func() { _ = conn.SetReadDeadline(time.Now().Add(s.readTimeout)) }
+	extend()
+	conn.SetPongHandler(func(string) error { extend(); return nil })
+
+	// Tear the connection down when ctx is cancelled, and ping so a silent
+	// relay is noticed. WriteControl is safe alongside WriteJSON.
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-stop:
+		ping := time.NewTicker(s.pingEvery)
+		defer ping.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-stop:
+				return
+			case <-ping.C:
+				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
+			}
 		}
 	}()
 
@@ -250,10 +293,19 @@ func (s *Subscriber) runOnce(ctx context.Context) error {
 			}
 			return fmt.Errorf("read frame: %w", err)
 		}
+		extend()
 
-		eventType := http.Header(frame.Header).Get("X-GitHub-Event")
-		deliveryID := http.Header(frame.Header).Get("X-GitHub-Delivery")
-		result := s.ingester.Ingest(eventType, deliveryID, frame.Body)
+		header := http.Header(frame.Header)
+		eventType := header.Get("X-GitHub-Event")
+		deliveryID := header.Get("X-GitHub-Delivery")
+		var result IngestResult
+		if s.cfg.Secret != "" && !validSignature(s.cfg.Secret, frame.Body, header.Get("X-Hub-Signature-256")) {
+			logger.Logger.Warn("Rejected relay delivery with a missing or bad signature",
+				zap.String("repo", s.cfg.Repo), zap.String("delivery_id", deliveryID))
+			result = IngestResult{Status: http.StatusUnauthorized, Message: "invalid signature"}
+		} else {
+			result = s.ingester.Ingest(eventType, deliveryID, frame.Body)
+		}
 
 		metrics.GetRegistry().WebhookEventsTotal.
 			WithLabelValues(eventType, "ws_"+wsOutcome(result.Status)).Inc()
@@ -281,6 +333,21 @@ type wsAck struct {
 	Status int                 `json:"Status"`
 	Header map[string][]string `json:"Header,omitempty"`
 	Body   []byte              `json:"Body,omitempty"`
+}
+
+// validSignature checks GitHub's "sha256=<hex>" HMAC of body in constant time.
+func validSignature(secret string, body []byte, header string) bool {
+	got, ok := strings.CutPrefix(header, "sha256=")
+	if !ok {
+		return false
+	}
+	sig, err := hex.DecodeString(got)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(sig, mac.Sum(nil))
 }
 
 func wsOutcome(status int) string {
@@ -386,33 +453,23 @@ func (s *Subscriber) activateHook(ctx context.Context, hook *hookResponse) error
 	return nil
 }
 
-// deleteHook is best-effort; failures only result in a stale hook in the
-// repo's settings, not a delivery problem. Errors are logged at debug level.
+// deleteHook removes the hook and, once it is gone, its ledger entry. A hook
+// that could not be deleted stays in the ledger for the next start to sweep.
 func (s *Subscriber) deleteHook(ctx context.Context, hook *hookResponse) {
 	if hook == nil || hook.URL == "" {
 		return
 	}
-	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dctx, http.MethodDelete, hook.URL, nil)
-	if err != nil {
-		logger.Logger.Debug("delete hook: build request", zap.Error(err))
-		return
+	if deleteHookURL(ctx, s.httpClient, s.cfg.Token, hook.URL) {
+		_ = s.ledger.Remove(hook.URL)
 	}
-	s.applyAuth(req)
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		logger.Logger.Debug("delete hook: request failed", zap.Error(err))
-		return
-	}
-	resp.Body.Close()
 }
 
-func (s *Subscriber) applyAuth(req *http.Request) {
-	// REST calls go through the standard GitHub API, which requires the
-	// "Bearer" (or "token") prefix. The WebSocket dial uses the bare token
-	// form because that's what the relay expects (see Run/runOnce).
-	req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
+func (s *Subscriber) applyAuth(req *http.Request) { setAPIHeaders(req, s.cfg.Token) }
+
+// setAPIHeaders sets REST auth. REST calls need the "Bearer" prefix; the
+// WebSocket dial uses the bare token because that is what the relay expects.
+func setAPIHeaders(req *http.Request, token string) {
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 }

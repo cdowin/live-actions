@@ -166,12 +166,18 @@ func SetupAndRun(staticFS embed.FS) {
 	)
 	if cfg.Vars.WebhookTransport == "websocket" {
 		subscriberConfigs := websocketSubscriberConfigs(cfg.Vars)
+		// Hooks a crash left behind are in the ledger next to the database.
+		ledger := ghws.NewLedger(filepath.Join(filepath.Dir(cfg.Vars.DatabasePath), "relay-hooks.json"))
+		if len(subscriberConfigs) > 0 {
+			ghws.SweepLeftoverHooks(context.Background(), subscriberConfigs[0], ledger, nil)
+		}
 		subscribers := make([]*ghws.Subscriber, 0, len(subscriberConfigs))
 		for _, subscriberConfig := range subscriberConfigs {
 			sub, err := ghws.NewSubscriber(subscriberConfig, ingestAdapter{h: webhookHandler})
 			if err != nil {
 				logger.Logger.Fatal("Invalid WebSocket subscriber config", zap.String("repo", subscriberConfig.Repo), zap.Error(err))
 			}
+			sub.SetLedger(ledger)
 			subscribers = append(subscribers, sub)
 		}
 

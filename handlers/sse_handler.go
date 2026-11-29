@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"net/http"
 	"sync"
 	"time"
 
@@ -221,8 +222,20 @@ func (h *SSEHandler) SubscriberCount() int {
 // subscriberCount is retained as a lower-case alias for older test call sites.
 func (h *SSEHandler) subscriberCount() int { return h.SubscriberCount() }
 
+// maxSSEClients caps concurrent live connections so a runaway client cannot
+// hold unbounded goroutines and buffers.
+const maxSSEClients = 100
+
 func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if h.SubscriberCount() >= maxSSEClients {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "too many live connections"})
+			return
+		}
+		// The server's 30s WriteTimeout would cut every stream at the moment
+		// its keepalive is due; a stream needs no write deadline of its own.
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
