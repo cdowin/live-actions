@@ -5,6 +5,7 @@ import type {
   FailureAnalyticsResponse,
   LabelDemandResponse,
   RepositoriesResponse,
+  PoolResponse,
   Period,
 } from './types'
 
@@ -97,4 +98,8 @@ export async function getLabelDemand(
 
 export async function getRepositories(): Promise<RepositoriesResponse> {
   return fetchJson('/api/repositories')
+}
+
+export async function getPool(): Promise<PoolResponse> {
+  return fetchJson('/api/pool')
 }

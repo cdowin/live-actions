@@ -139,3 +139,34 @@ export interface LabelDemandResponse {
 export interface RepositoriesResponse {
   repositories: string[]
 }
+
+export interface PoolContainer {
+  name: string
+  repo: string
+  lane: string
+  started_at: string
+  cpu_percent: number
+  mem_used_bytes: number
+  cpu_limit: number
+  mem_limit_bytes: number
+}
+
+export interface PoolHost {
+  name: string
+  ok: boolean
+  error?: string
+  cpus: number
+  mem_bytes: number
+  reserved_cpus: number
+  reserved_mem_bytes: number
+  containers: PoolContainer[]
+  dispatch: string[]
+}
+
+export interface PoolResponse {
+  enabled: boolean
+  error?: string
+  collected_at?: string
+  age_seconds: number
+  hosts: PoolHost[]
+}

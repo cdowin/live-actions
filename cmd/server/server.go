@@ -84,6 +84,7 @@ func SetupAndRun(staticFS embed.FS) {
 	webhookHandler := handlers.NewWebhookHandler(cfg, db)
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
+	poolHandler := handlers.NewPoolHandler(cfg.Vars.PoolStatusPath)
 
 	// Register dynamic Prometheus collectors now that pools and services exist.
 	pmReg := pkgmetrics.GetRegistry()
@@ -128,6 +129,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())
 	r.GET("/api/analytics/labels", handlers.ValidateOrigin(), apiHandler.GetLabelDemand())
 	r.GET("/api/repositories", handlers.ValidateOrigin(), apiHandler.GetRepositories())
+	r.GET("/api/pool", handlers.ValidateOrigin(), poolHandler.Get())
 	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE())
 	r.GET("/metrics", metricsHandler.Metrics())
 	r.GET("/healthz", func(c *gin.Context) {

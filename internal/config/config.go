@@ -33,6 +33,10 @@ type Vars struct {
 	GitHubOrg        string
 	GitHubEnterprise string // enterprise slug
 	GitHubEvents     string // comma-separated list, default "workflow_job,workflow_run"
+
+	// PoolStatusPath is a JSON snapshot of the self-hosted runner hosts,
+	// written by scripts/pool_collector.py. Empty turns the Runner Hosts page off.
+	PoolStatusPath string
 }
 
 type Config struct {
@@ -73,6 +77,7 @@ func NewConfig() (*Config, error) {
 		GitHubOrg:        os.Getenv("GITHUB_ORG"),
 		GitHubEnterprise: os.Getenv("GITHUB_ENTERPRISE"),
 		GitHubEvents:     getEnvOrDefault("GITHUB_EVENTS", "workflow_job,workflow_run"),
+		PoolStatusPath:   os.Getenv("POOL_STATUS_PATH"),
 	}
 
 	config := &Config{Vars: vars}
